@@ -16,5 +16,5 @@ Allow Windows Firewall on Private networks the first time.
 - `server.py` local server (Python standard library only)
 - `index.html` PC page
 - `qr.js` offline QR generator ([qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator), MIT)
-
-All files sit in one folder, so they can be uploaded to GitHub with **Add file > Upload files**.
+  
+  # khaled
