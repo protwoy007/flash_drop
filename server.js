@@ -1,5 +1,6 @@
 import express from "express";
 import crypto from "crypto";
+import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -74,13 +75,33 @@ function chooseChunkSize(length) {
   return 4 * 1024 * 1024; // stays well under reverse-proxy body limits with 4x parallel pipelining
 }
 
+function getLanIp() {
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === "IPv4" && !net.internal) {
+        return net.address;
+      }
+    }
+  }
+  return null;
+}
+
 function baseUrl(req) {
   const protoHeader = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
-  const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "")
-    .split(",")[0]
-    .trim();
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const hostHeader = forwardedHost || String(req.headers.host || "").split(",")[0].trim();
   const proto = protoHeader || req.protocol || "http";
-  if (!hostHeader) return `http://localhost:${PORT}`;
+  if (!hostHeader) {
+    const ip = getLanIp();
+    return `http://${ip || "localhost"}:${PORT}`;
+  }
+  if (!forwardedHost && /^(localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/i.test(hostHeader)) {
+    const match = hostHeader.match(/:(\d+)$/);
+    const portPart = match ? match[1] : String(PORT);
+    const ip = getLanIp();
+    if (ip) return `${proto}://${ip}:${portPart}`;
+  }
   return `${proto}://${hostHeader}`;
 }
 
@@ -869,5 +890,9 @@ app.use((err, _req, res, _next) => {
 });
 
 app.listen(PORT, HOST, () => {
-  console.log(`FlashDrop is running on http://${HOST}:${PORT}`);
+  const ip = getLanIp();
+  console.log(`FlashDrop is running on http://localhost:${PORT}`);
+  if (ip) {
+    console.log(`Phone / LAN address: http://${ip}:${PORT}`);
+  }
 });
