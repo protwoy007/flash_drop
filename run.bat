@@ -52,8 +52,14 @@ if "%NEED_INSTALL%"=="1" (
 echo.
 echo Starting FlashDrop...
 echo Keep this window open while transferring files or folders.
-echo If Windows Firewall asks, click Allow on Private networks.
-echo.
+netsh advfirewall firewall show rule name="FlashDrop Port 3000" >nul 2>nul
+if %errorlevel% neq 0 (
+  echo.
+  echo TIP: If your phone cannot load the page, Windows Firewall may be blocking port 3000.
+  echo Click Allow on the Windows Firewall prompt ^(Private networks^), or run as Administrator once:
+  echo   netsh advfirewall firewall add rule name="FlashDrop Port 3000" dir=in action=allow protocol=TCP localport=3000
+  echo.
+)
 
 start "" /b cmd /c "timeout /t 1 /nobreak >nul && start http://localhost:3000"
 node server.js

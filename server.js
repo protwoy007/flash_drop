@@ -1,5 +1,6 @@
 import express from "express";
 import crypto from "crypto";
+import dgram from "dgram";
 import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -75,16 +76,97 @@ function chooseChunkSize(length) {
   return 4 * 1024 * 1024; // stays well under reverse-proxy body limits with 4x parallel pipelining
 }
 
-function getLanIp() {
+const VIRTUAL_IFACE_RE =
+  /wsl|hyper-v|vethernet|virtualbox|vbox|vmware|docker|tailscale|zerotier|bluetooth|hamachi|loopback|isatap|teredo|tun\d|tap\d/i;
+
+function isPrivateIpv4(ip) {
+  if (!ip) return false;
+  if (ip.startsWith("192.168.")) return true;
+  if (ip.startsWith("10.")) return true;
+  const m = ip.match(/^172\.(\d+)\./);
+  if (m) {
+    const oct = Number(m[1]);
+    return oct >= 16 && oct <= 31;
+  }
+  return false;
+}
+
+function getCandidateLanIps() {
   const nets = os.networkInterfaces();
+  const candidates = [];
   for (const name of Object.keys(nets)) {
+    const isVirtual = VIRTUAL_IFACE_RE.test(name);
+    const isWifi = /wi-?fi|wlan|wireless/i.test(name);
+    const isEth = /eth|en\d|ethernet/i.test(name);
     for (const net of nets[name] || []) {
-      if (net.family === "IPv4" && !net.internal) {
-        return net.address;
-      }
+      if (net.family !== "IPv4" || net.internal) continue;
+      if (net.address.startsWith("169.254.")) continue; // skip unreachable APIPA link-local
+      let score = 0;
+      if (isVirtual) score -= 100;
+      if (isPrivateIpv4(net.address)) score += 50;
+      if (isWifi) score += 30;
+      else if (isEth) score += 15;
+      if (net.address.startsWith("192.168.137.")) score += 20; // Windows Mobile Hotspot
+      candidates.push({ address: net.address, name, score });
     }
   }
-  return null;
+  candidates.sort((a, b) => b.score - a.score);
+  const seen = new Set();
+  const unique = [];
+  for (const c of candidates) {
+    if (!seen.has(c.address)) {
+      seen.add(c.address);
+      unique.push(c);
+    }
+  }
+  return unique;
+}
+
+let cachedRouteIp = null;
+function probeRouteIp() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ip) => {
+      if (settled) return;
+      settled = true;
+      resolve(ip);
+    };
+    try {
+      const sock = dgram.createSocket("udp4");
+      sock.once("error", () => {
+        try { sock.close(); } catch {}
+        finish(null);
+      });
+      sock.connect(80, "8.8.8.8", () => {
+        try {
+          const addr = sock.address();
+          const ip = addr && typeof addr === "object" ? addr.address : null;
+          sock.close();
+          if (ip && !ip.startsWith("127.") && !ip.startsWith("169.254.")) {
+            cachedRouteIp = ip;
+            finish(ip);
+            return;
+          }
+        } catch {}
+        finish(null);
+      });
+      setTimeout(() => {
+        try { sock.close(); } catch {}
+        finish(null);
+      }, 200).unref();
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function getLanIp() {
+  const candidates = getCandidateLanIps();
+  if (cachedRouteIp && !cachedRouteIp.startsWith("169.254.")) {
+    const match = candidates.find((c) => c.address === cachedRouteIp);
+    if (match && match.score >= 0) return cachedRouteIp;
+  }
+  return candidates.length > 0 ? candidates[0].address : null;
 }
 
 function baseUrl(req) {
@@ -103,6 +185,21 @@ function baseUrl(req) {
     if (ip) return `${proto}://${ip}:${portPart}`;
   }
   return `${proto}://${hostHeader}`;
+}
+
+function getAlternateLanUrls(req, sid) {
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  if (forwardedHost) return [];
+  const hostHeader = String(req.headers.host || "").split(",")[0].trim();
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/i.test(hostHeader)) return [];
+  const match = hostHeader.match(/:(\d+)$/);
+  const portPart = match ? match[1] : String(PORT);
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0].trim();
+  const list = getCandidateLanIps();
+  return list.map((c) => ({
+    label: `${c.name} (${c.address})`,
+    url: `${proto}://${c.address}:${portPart}/r/${sid}`,
+  }));
 }
 
 function contentDisposition(filename) {
@@ -161,6 +258,7 @@ function getLiveStats(session) {
     etaSeconds,
     activeCount,
     completedFiles,
+    cancelled: Boolean(session.cancelledAt && activeCount === 0 && totalSent < session.totalSize),
     senderConnected: Boolean(session.sse && !session.sse.writableEnded),
   };
 }
@@ -184,6 +282,7 @@ function publicSessionInfo(req, sid) {
     id: sid,
     url: `${origin}/r/${sid}`,
     zipUrl: `${origin}/zip/${sid}`,
+    lanUrls: getAlternateLanUrls(req, sid),
     folderName: s.folderName,
     isFolder: s.isFolder,
     fileCount: s.files.length,
@@ -265,6 +364,7 @@ function createPullTransfer(session, fileIndex, start, end) {
 
   transfers.set(tid, t);
   session.activeTransfers.add(tid);
+  session.cancelledAt = null;
 
   const delivered = sendSseEvent(session, "transfer_start", {
     tid,
@@ -422,6 +522,8 @@ h1{font-size:26px;font-weight:800;letter-spacing:-.03em;margin:0 0 6px;word-brea
 .offline.on{display:block}
 .btn{display:block;width:100%;text-align:center;padding:16px;border:0;border-radius:14px;background:var(--acc);color:#fff;font:600 16px inherit;font-family:inherit;text-decoration:none;cursor:pointer;margin-bottom:10px}
 .btn.sec{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+.btn.cancel{background:transparent;color:#D93025;border:1.5px solid #D93025;padding:11px;margin:10px 0 0;display:none}
+.btn.cancel.on{display:block}
 .list{margin-top:14px}
 a.b{display:block;padding:14px 16px;margin:8px 0;border-radius:14px;background:var(--card);color:var(--ink);text-decoration:none;border:1px solid var(--line);word-break:break-word}
 a.b .n{display:block;font-weight:600;font-size:15px}
@@ -437,8 +539,9 @@ a.b small{display:block;color:var(--mute);margin-top:4px;font-size:13px;font-var
     <div class="stats-top"><strong id="spd">0 B/s</strong><span id="eta">Waiting…</span></div>
     <div class="bar"><i id="prog"></i></div>
     <div class="stats-sub"><span id="sent">0 B / ${human(session.totalSize)}</span><span id="pct">0%</span></div>
+    <button id="cancelBtn" class="btn cancel" type="button" onclick="cancelTransfer()">Cancel transfer</button>
   </div>
-  <a class="btn" href="${escapeHtml(`${origin}/zip/${sid}`)}" download>${escapeHtml(zipLabel)}</a>
+  <a class="btn" href="/zip/${sid}" download>${escapeHtml(zipLabel)}</a>
   <button class="btn sec" type="button" onclick="downloadAll()">Download files individually</button>
   <div class="list">${itemsHtml}</div>
   ${extraNotice}
@@ -447,24 +550,41 @@ a.b small{display:block;color:var(--mute);margin-top:4px;font-size:13px;font-var
 const fmt=n=>{const u=['B','KB','MB','GB','TB'];let i=0;n=Math.max(0,n||0);while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):Math.round(n))+' '+u[i]};
 const fmtEta=s=>{if(s==null||!isFinite(s))return 'Calculating…';if(s<1)return 'Almost done';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sec=Math.floor(s%60);if(h>0)return h+'h '+m+'m left';if(m>0)return m+'m '+sec+'s left';return sec+'s left'};
 const links=[...document.querySelectorAll('a.b')];
+let dlTimers=[];
 function downloadAll(){
-  links.forEach((a,i)=>setTimeout(()=>{const x=document.createElement('a');x.href=a.href;x.download='';document.body.appendChild(x);x.click();x.remove()},i*850));
+  dlTimers.forEach(t=>clearTimeout(t));
+  dlTimers=links.map((a,i)=>setTimeout(()=>{const x=document.createElement('a');x.href=a.href;x.download='';document.body.appendChild(x);x.click();x.remove()},i*850));
+}
+async function cancelTransfer(){
+  dlTimers.forEach(t=>clearTimeout(t));
+  dlTimers=[];
+  const btn=document.getElementById('cancelBtn');
+  btn.disabled=true;
+  btn.textContent='Cancelling…';
+  try{
+    await fetch('/api/session/${sid}/cancel',{method:'POST'});
+  }finally{
+    btn.disabled=false;
+    btn.textContent='Cancel transfer';
+    poll();
+  }
 }
 async function poll(){
   try{
-    const r=await fetch('/api/status/${sid}');
+    const r=await fetch('/api/status/${sid}',{cache:'no-store'});
     if(!r.ok)return;
     const d=await r.json();
     document.getElementById('off').classList.toggle('on',!d.senderConnected);
     const active=d.activeCount>0||d.totalSent>0;
     document.getElementById('stats').classList.toggle('on',active);
+    document.getElementById('cancelBtn').classList.toggle('on',d.activeCount>0);
     if(active){
       const pc=d.totalSize?Math.min(100,d.totalSent/d.totalSize*100):100;
       document.getElementById('prog').style.width=pc.toFixed(2)+'%';
       document.getElementById('pct').textContent=pc.toFixed(pc<10&&pc>0?1:0)+'%';
       document.getElementById('sent').textContent=fmt(d.totalSent)+' / '+fmt(d.totalSize);
-      document.getElementById('spd').textContent=d.activeCount>0?fmt(d.speedBps)+'/s':(pc>=100?'Completed':'Idle');
-      document.getElementById('eta').textContent=d.activeCount>0?fmtEta(d.etaSeconds):(pc>=100?'All received':'Ready');
+      document.getElementById('spd').textContent=d.activeCount>0?fmt(d.speedBps)+'/s':(pc>=100?'Completed':(d.cancelled?'Cancelled':'Idle'));
+      document.getElementById('eta').textContent=d.activeCount>0?fmtEta(d.etaSeconds):(pc>=100?'All received':(d.cancelled?'Stopped':'Ready'));
     }
     if(Array.isArray(d.files)){
       for(const f of d.files){
@@ -572,6 +692,23 @@ app.post("/api/session", express.json({ limit: "8mb" }), (req, res) => {
     ...publicSessionInfo(req, sid),
     senderToken,
   });
+});
+
+app.post("/api/session/:sid/cancel", (req, res) => {
+  const { sid } = req.params;
+  if (!SID_RE.test(sid) || !sessions.has(sid)) {
+    return res.status(404).json({ ok: false });
+  }
+  const s = sessions.get(sid);
+  const cancelledCount = s.activeTransfers.size;
+  for (const tid of [...s.activeTransfers]) {
+    destroyTransfer(tid, "Cancelled by user.");
+  }
+  s.speedSamples = [];
+  s.ewmaSpeed = 0;
+  s.cancelledAt = Date.now();
+  sendSseEvent(s, "session_cancelled", { sid, cancelledCount });
+  return res.json({ ok: true, cancelledCount });
 });
 
 app.delete("/api/session/:sid", (req, res) => {
@@ -759,6 +896,20 @@ async function handleFileDownload(req, res, sid, idx) {
     return res.end();
   }
 
+  if (req.method === "HEAD") {
+    const length = end - start + 1;
+    res.status(code);
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", String(length));
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "no-store");
+    if (code === 206) {
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+    }
+    res.setHeader("Content-Disposition", contentDisposition(f.name));
+    return res.end();
+  }
+
   if (!s.sse || s.sse.writableEnded) {
     return res
       .status(503)
@@ -820,15 +971,24 @@ app.get("/zip/:sid", async (req, res) => {
     return res.status(404).type("text/plain").send("Expired");
   }
   const s = sessions.get(sid);
+  const plan = planZip64Archive(s.files);
+  const archiveName = s.folderName ? `${safeBaseName(s.folderName)}.zip` : `flashdrop-${sid}.zip`;
+
+  if (req.method === "HEAD") {
+    res.status(200);
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Length", plan.totalSize.toString());
+    res.setHeader("Content-Disposition", contentDisposition(archiveName));
+    res.setHeader("Cache-Control", "no-store");
+    return res.end();
+  }
+
   if (!s.sse || s.sse.writableEnded) {
     return res
       .status(503)
       .type("text/plain")
       .send("Sender tab is offline. Please reopen the FlashDrop sender page.");
   }
-
-  const plan = planZip64Archive(s.files);
-  const archiveName = s.folderName ? `${safeBaseName(s.folderName)}.zip` : `flashdrop-${sid}.zip`;
 
   res.status(200);
   res.setHeader("Content-Type", "application/zip");
@@ -889,10 +1049,13 @@ app.use((err, _req, res, _next) => {
   }
 });
 
-app.listen(PORT, HOST, () => {
-  const ip = getLanIp();
+app.listen(PORT, HOST, async () => {
+  await probeRouteIp();
+  const candidates = getCandidateLanIps();
   console.log(`FlashDrop is running on http://localhost:${PORT}`);
-  if (ip) {
-    console.log(`Phone / LAN address: http://${ip}:${PORT}`);
+  if (candidates.length > 0) {
+    for (const c of candidates) {
+      console.log(`Phone / LAN address (${c.name}): http://${c.address}:${PORT}`);
+    }
   }
 });
