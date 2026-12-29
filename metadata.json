@@ -1,0 +1,5 @@
+{
+  "name": "FlashDrop",
+  "description": "Send files to a phone by picking files and scanning a QR code to start the download.",
+  "requestFramePermissions": []
+}
