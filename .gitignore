@@ -5,3 +5,4 @@ __pycache__/
 .idea/
 tree.txt
 .env
+upload.bat
