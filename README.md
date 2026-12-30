@@ -1,20 +1,15 @@
 # FlashDrop
 
-Send files from a Windows PC to a phone over the same Wi-Fi. Pick files, scan the QR code, the download starts. No upload, no cloud, no size limit.
+Send files and folders from a Windows PC to a phone over the same Wi-Fi. Choose files, scan the QR code, the download starts. Files are read straight from disk, so there is no upload, no cloud and no size limit.
 
 ## Run
 
-1. Install Python 3 (tick "Add python.exe to PATH").
-2. Double-click `run.bat`.
-3. Press **Choose files**, then scan the QR code with your phone.
+1. Double-click `run.bat` (it installs Node.js and the packages on first run).
+2. Click **Choose files** or **Choose folder**.
+3. Scan the QR code with your phone.
 
-Allow Windows Firewall on Private networks the first time.
+Allow Windows Firewall on Private networks the first time. Keep the black window open while transferring.
 
-## Files
+## Credit
 
-- `run.bat` starts the app
-- `server.py` local server (Python standard library only)
-- `index.html` PC page
-- `qr.js` offline QR generator ([qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator), MIT)
-  
-  # khaled
+Built by Khaled, 2026.

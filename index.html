@@ -2,9 +2,9 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FlashDrop</title>
-<meta name="description" content="Send files and folders from 1 KB to 100 GB by scanning a QR code with real-time speed and ETA.">
+<meta name="description" content="Send files and folders of any size by scanning a QR code with real-time speed and ETA.">
 <meta property="og:title" content="FlashDrop">
-<meta property="og:description" content="Send files and folders from 1 KB to 100 GB by scanning a QR code with real-time speed and ETA.">
+<meta property="og:description" content="Send files and folders of any size by scanning a QR code with real-time speed and ETA.">
 <style>
 :root{--bg:#F2F4F0;--ink:#101814;--mute:#6B7670;--line:#D5DAD3;--acc:#1F6BFF;--card:#fff;--ok:#12805C}
 @media (prefers-color-scheme:dark){:root{--bg:#12161A;--ink:#EEF2EE;--mute:#8E9A94;--line:#2A322E;--card:#1B2126;--ok:#34D399}}
@@ -71,16 +71,13 @@ h1{font-size:clamp(40px,8vw,64px);font-weight:800;letter-spacing:-.04em;margin:0
 <button id="i" aria-label="Help">i</button>
 <main>
   <h1>FlashDrop</h1>
-  <p class="sub">Files &amp; folders · 1 KB to 100 GB · direct stream</p>
-  <input id="fileInput" type="file" multiple hidden>
-  <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
+  <p class="sub">Files &amp; folders · any size · direct from disk</p>
   <div id="picker">
     <div id="dropzone">
       <div class="pick-row">
         <button id="pickFiles" class="pick-btn" type="button">Choose files</button>
         <button id="pickFolder" class="pick-btn alt" type="button">Choose folder</button>
       </div>
-      <p class="drop-hint">or drag &amp; drop files or entire folders here</p>
     </div>
     <p id="err"></p>
   </div>
@@ -101,7 +98,7 @@ h1{font-size:clamp(40px,8vw,64px);font-weight:800;letter-spacing:-.04em;margin:0
       <div class="stats-foot"><span id="stSummary">Ready to scan</span><span id="stPct">0%</span></div>
     </div>
     <div id="files"></div>
-    <p id="conn">Keep this tab open while transferring.</p>
+    <p id="conn">Keep the black window open while transferring.</p>
     <div class="act-row">
       <button id="cancelBtn" class="act-btn cancel" type="button">Cancel</button>
       <button id="again" class="act-btn" type="button">Send something else</button>
@@ -111,30 +108,26 @@ h1{font-size:clamp(40px,8vw,64px);font-weight:800;letter-spacing:-.04em;margin:0
 <div id="info"><div id="sheet">
   <h2>How it works</h2>
   <ol>
-    <li>Click <b>Choose files</b>, <b>Choose folder</b>, or drop items into the box.</li>
-    <li>The QR code appears immediately — no waiting to pre-upload.</li>
-    <li>Scan the QR code with your phone camera (or share the link). The download starts straight away.</li>
+    <li>Connect your phone to the same Wi-Fi as this PC.</li>
+    <li>Click <b>Choose files</b> or <b>Choose folder</b>. A Windows window opens (check the taskbar if it is hidden).</li>
+    <li>Scan the QR code with your phone camera. The download starts straight away.</li>
   </ol>
-  <p>Files stream directly from your device in parallel chunks straight to the receiver, with zero server storage — so 1 KB or 100 GB works smoothly with HTTP resume support.</p>
-  <p>Folders download as an instant streamed <b>ZIP64</b> archive (zero compression overhead for maximum speed) or file-by-file.</p>
-  <p>Real-time speed and remaining time update automatically while transferring. Keep this tab open until the transfer reaches 100%.</p>
+  <p>Files are read straight from your disk and sent over Wi-Fi. No upload, no copy, no browser in the middle, so 10 KB or 100 GB works the same, with resume support.</p>
+  <p>Folders download as an instant streamed <b>ZIP64</b> archive or file by file.</p>
+  <p>Fastest speed: use a 5 GHz Wi-Fi band, or turn on the PC's Mobile Hotspot and join it from the phone.</p>
+  <p>Keep the black window open until the transfer reaches 100%. This tab can be closed.</p>
   <p>Transfer address: <code id="addr"></code></p>
   <button id="close" type="button">Got it</button>
 </div></div>
 <script src="/qr.js"></script>
 <script>
 const $=id=>document.getElementById(id);
-const CONCURRENCY=4;
-const MAX_RETRIES=3;
 const fmt=n=>{const u=['B','KB','MB','GB','TB'];let i=0;n=Math.max(0,Number(n)||0);while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):Math.round(n))+' '+u[i]};
 const fmtEta=s=>{if(s==null||!isFinite(s))return 'Calculating…';if(s<1)return 'Almost done';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sec=Math.floor(s%60);if(h>0)return h+'h '+m+'m';if(m>0)return m+'m '+sec+'s';return sec+'s'};
+const HDR={'X-FlashDrop':'1'};
 
 let session=null;
-let selectedFiles=[];
-let sse=null;
 let pollTimer=null;
-let activeControllers=new Map();
-let wakeLock=null;
 let totalSize=0;
 
 $('addr').textContent=location.host;
@@ -147,164 +140,60 @@ $('copyBtn').onclick=async()=>{
   if(!v)return;
   try{
     await navigator.clipboard.writeText(v);
-    $('copyBtn').textContent='Copied';
-    setTimeout(()=>{$('copyBtn').textContent='Copy'},1500);
   }catch{
     $('shareUrl').select();
     document.execCommand('copy');
-    $('copyBtn').textContent='Copied';
-    setTimeout(()=>{$('copyBtn').textContent='Copy'},1500);
   }
+  $('copyBtn').textContent='Copied';
+  setTimeout(()=>{$('copyBtn').textContent='Copy'},1500);
 };
 
-window.addEventListener('beforeunload',e=>{
-  if(activeControllers.size>0){
-    e.preventDefault();
-    e.returnValue='';
-  }
-});
-
-async function requestWakeLock(){
-  try{
-    if('wakeLock' in navigator&&!wakeLock){
-      wakeLock=await navigator.wakeLock.request('screen');
-      wakeLock.addEventListener('release',()=>{wakeLock=null});
-    }
-  }catch{}
-}
-function releaseWakeLock(){
-  if(wakeLock){try{wakeLock.release()}catch{}wakeLock=null}
-}
-
-function readAllEntries(reader){
-  return new Promise((resolve,reject)=>{
-    const all=[];
-    function next(){
-      reader.readEntries(batch=>{
-        if(!batch.length)return resolve(all);
-        all.push(...batch);
-        next();
-      },reject);
-    }
-    next();
-  });
-}
-
-async function traverseEntry(entry,prefix){
-  if(entry.isFile){
-    const file=await new Promise((resolve,reject)=>entry.file(resolve,reject));
-    const relPath=prefix?prefix+'/'+file.name:file.name;
-    return [{file,name:file.name,relPath,size:file.size}];
-  }
-  if(entry.isDirectory){
-    const reader=entry.createReader();
-    const children=await readAllEntries(reader);
-    const out=[];
-    const nextPrefix=prefix?prefix+'/'+entry.name:entry.name;
-    for(const child of children){
-      const nested=await traverseEntry(child,nextPrefix);
-      for(const item of nested)out.push(item);
-    }
-    return out;
-  }
-  return [];
-}
-
-async function collectDroppedItems(dataTransfer){
-  const items=[...(dataTransfer.items||[])];
-  if(items.length&&items[0].webkitGetAsEntry){
-    const entries=items.map(it=>it.webkitGetAsEntry()).filter(Boolean);
-    const collected=[];
-    let folderName=null;
-    let hasFolder=false;
-    for(const entry of entries){
-      if(entry.isDirectory){
-        hasFolder=true;
-        if(!folderName&&entries.length===1)folderName=entry.name;
-      }
-      const list=await traverseEntry(entry,'');
-      for(const item of list)collected.push(item);
-    }
-    return {items:collected,folderName,isFolder:hasFolder};
-  }
-  const files=[...(dataTransfer.files||[])];
-  return {
-    items:files.map(f=>({file:f,name:f.name,relPath:f.webkitRelativePath||f.name,size:f.size})),
-    folderName:null,
-    isFolder:false,
-  };
-}
-
-function collectFromInput(fileList,fromFolderBtn){
-  const files=[...(fileList||[])];
-  let folderName=null;
-  let isFolder=Boolean(fromFolderBtn);
-  const items=files.map(f=>{
-    const rel=f.webkitRelativePath||f.name;
-    if(rel.includes('/')){
-      isFolder=true;
-      if(!folderName)folderName=rel.split('/')[0];
-    }
-    return {file:f,name:f.name,relPath:rel,size:f.size};
-  });
-  return {items,folderName:isFolder?folderName:null,isFolder};
-}
-
-async function startSession(bundle){
+async function pick(kind){
   $('err').textContent='';
-  if(!bundle.items.length)return;
-  $('pickFiles').disabled=true;
-  $('pickFolder').disabled=true;
-
+  const b1=$('pickFiles'),b2=$('pickFolder');
+  const t1=b1.textContent,t2=b2.textContent;
+  b1.disabled=b2.disabled=true;
+  (kind==='files'?b1:b2).textContent='Waiting for window…';
   try{
-    const resp=await fetch('/api/session',{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({
-        folderName:bundle.folderName,
-        isFolder:bundle.isFolder,
-        files:bundle.items.map(it=>({name:it.name,relPath:it.relPath,size:it.size})),
-      }),
-    });
+    const resp=await fetch('/api/pick/'+kind,{method:'POST',headers:HDR});
     const data=await resp.json();
     if(!resp.ok)throw new Error(data.error||'Could not start transfer.');
     if(data.empty)return;
-
-    selectedFiles=bundle.items;
-    session=data;
-    totalSize=data.totalSize;
-
-    renderQrUrl(data.url);
-    renderLanSwitcher(data.lanUrls||[],data.url);
-
-    const preview=data.files.slice(0,250);
-    $('files').innerHTML=preview.map((f,i)=>`<div class="f"><div class="f-top"><b class="fn"></b><span id="s${i}">${fmt(f.size)}</span></div><div class="bar sm"><i id="p${i}"></i></div></div>`).join('')+
-      (data.fileCount>preview.length?`<div class="more-note">Showing ${preview.length} of ${data.fileCount.toLocaleString()} files (${fmt(totalSize)} total)</div>`:'');
-    [...document.querySelectorAll('.fn')].forEach((el,i)=>{el.textContent=preview[i].relPath});
-
-    $('stSpeed').textContent='0 B/s';
-    $('stSpeed').className='acc';
-    $('stEta').textContent='Waiting…';
-    $('stSent').textContent='0 B / '+fmt(totalSize);
-    $('stBar').style.width='0%';
-    $('stPct').textContent='0%';
-    $('stSummary').textContent=data.fileCount.toLocaleString()+(data.fileCount===1?' file':' files')+(data.isFolder?' · folder':'');
-
-    $('picker').style.display='none';
-    $('res').style.display='block';
-
-    connectEvents(data.id,data.senderToken);
-    clearInterval(pollTimer);
-    pollTimer=setInterval(pollStatus,400);
-    pollStatus();
+    showSession(data);
   }catch(err){
     $('err').textContent=err&&err.message?err.message:'Could not create transfer session.';
   }finally{
-    $('pickFiles').disabled=false;
-    $('pickFolder').disabled=false;
-    $('fileInput').value='';
-    $('folderInput').value='';
+    b1.disabled=b2.disabled=false;
+    b1.textContent=t1;b2.textContent=t2;
   }
+}
+
+function showSession(data){
+  session=data;
+  totalSize=data.totalSize;
+  renderQrUrl(data.url);
+  renderLanSwitcher(data.lanUrls||[],data.url);
+
+  const preview=data.files.slice(0,250);
+  $('files').innerHTML=preview.map((f,i)=>`<div class="f"><div class="f-top"><b class="fn"></b><span id="s${i}">${fmt(f.size)}</span></div><div class="bar sm"><i id="p${i}"></i></div></div>`).join('')+
+    (data.fileCount>preview.length?`<div class="more-note">Showing ${preview.length} of ${data.fileCount.toLocaleString()} files (${fmt(totalSize)} total)</div>`:'');
+  [...document.querySelectorAll('.fn')].forEach((el,i)=>{el.textContent=preview[i].relPath});
+
+  $('stSpeed').textContent='0 B/s';
+  $('stSpeed').className='acc';
+  $('stEta').textContent='Waiting…';
+  $('stSent').textContent='0 B / '+fmt(totalSize);
+  $('stBar').style.width='0%';
+  $('stPct').textContent='0%';
+  $('stSummary').textContent=data.fileCount.toLocaleString()+(data.fileCount===1?' file':' files')+(data.isFolder?' · folder':'');
+  $('conn').textContent='Keep the black window open while transferring.';
+
+  $('picker').style.display='none';
+  $('res').style.display='block';
+
+  clearInterval(pollTimer);
+  pollTimer=setInterval(pollStatus,400);
+  pollStatus();
 }
 
 function renderQrUrl(url){
@@ -317,11 +206,8 @@ function renderQrUrl(url){
 
 function renderLanSwitcher(lanUrls,activeUrl){
   const row=$('netRow');
-  if(!Array.isArray(lanUrls)||lanUrls.length<=1){
-    row.innerHTML='';
-    return;
-  }
   row.innerHTML='';
+  if(!Array.isArray(lanUrls)||lanUrls.length<=1)return;
   lanUrls.forEach(item=>{
     const b=document.createElement('button');
     b.type='button';
@@ -336,110 +222,10 @@ function renderLanSwitcher(lanUrls,activeUrl){
   });
 }
 
-function abortActiveTransfers(){
-  for(const ctrl of activeControllers.values())ctrl.abort();
-  activeControllers.clear();
-  releaseWakeLock();
-}
-
-function connectEvents(sid,token){
-  if(sse){try{sse.close()}catch{}sse=null}
-  sse=new EventSource('/api/events/'+encodeURIComponent(sid)+'?token='+encodeURIComponent(token));
-  sse.addEventListener('ready',()=>{
-    $('conn').textContent='Ready — keep this tab open while transferring.';
-  });
-  sse.addEventListener('transfer_start',e=>{
-    const msg=JSON.parse(e.data);
-    streamFileChunks(msg);
-  });
-  sse.addEventListener('transfer_cancel',e=>{
-    const {tid}=JSON.parse(e.data);
-    const ctrl=activeControllers.get(tid);
-    if(ctrl){ctrl.abort();activeControllers.delete(tid)}
-    if(activeControllers.size===0)releaseWakeLock();
-  });
-  sse.addEventListener('session_cancelled',()=>{
-    abortActiveTransfers();
-    $('stSpeed').textContent='Cancelled';
-    $('stSpeed').className='';
-    $('stEta').textContent='Stopped';
-    $('conn').textContent='Transfer cancelled. Scan again to restart or send something else.';
-  });
-  sse.onerror=()=>{
-    if(session)$('conn').textContent='Reconnecting to transfer channel…';
-  };
-}
-
-async function uploadChunkWithRetry(tid,seq,blob,signal){
-  for(let attempt=0;attempt<=MAX_RETRIES;attempt++){
-    if(signal.aborted)return;
-    try{
-      const resp=await fetch('/api/chunk/'+encodeURIComponent(tid)+'/'+seq+'?token='+encodeURIComponent(session.senderToken),{
-        method:'PUT',
-        headers:{'Content-Type':'application/octet-stream'},
-        body:blob,
-        signal,
-      });
-      if(resp.status===410||resp.status===403)return;
-      if(!resp.ok)throw new Error('HTTP '+resp.status);
-      return;
-    }catch(err){
-      if(signal.aborted)return;
-      if(attempt===MAX_RETRIES)throw err;
-      await new Promise(r=>setTimeout(r,200*(attempt+1)));
-    }
-  }
-}
-
-async function streamFileChunks(msg){
-  const {tid,fileIndex,start,end,chunkSize,totalChunks}=msg;
-  const item=selectedFiles[fileIndex];
-  if(!item||!session)return;
-  if(totalChunks<=0)return;
-
-  const ctrl=new AbortController();
-  activeControllers.set(tid,ctrl);
-  requestWakeLock();
-
-  let nextSeq=0;
-  let failed=false;
-
-  async function worker(){
-    while(!ctrl.signal.aborted&&!failed){
-      const seq=nextSeq++;
-      if(seq>=totalChunks)return;
-      const offset=start+seq*chunkSize;
-      const chunkEnd=Math.min(end+1,offset+chunkSize);
-      const slice=item.file.slice(offset,chunkEnd);
-      try{
-        await uploadChunkWithRetry(tid,seq,slice,ctrl.signal);
-      }catch(err){
-        if(ctrl.signal.aborted)return;
-        failed=true;
-        ctrl.abort();
-        fetch('/api/transfer/'+encodeURIComponent(tid)+'/error?token='+encodeURIComponent(session.senderToken),{
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({error:err&&err.message?err.message:'Read error'}),
-        }).catch(()=>{});
-        return;
-      }
-    }
-  }
-
-  const workers=[];
-  const count=Math.min(CONCURRENCY,totalChunks);
-  for(let i=0;i<count;i++)workers.push(worker());
-  await Promise.all(workers);
-
-  activeControllers.delete(tid);
-  if(activeControllers.size===0)releaseWakeLock();
-}
-
 async function pollStatus(){
   if(!session)return;
   try{
-    const resp=await fetch('/api/status/'+encodeURIComponent(session.id));
+    const resp=await fetch('/api/status/'+encodeURIComponent(session.id),{cache:'no-store'});
     if(!resp.ok)return;
     const d=await resp.json();
     const pc=d.totalSize?Math.min(100,d.totalSent/d.totalSize*100):100;
@@ -452,7 +238,7 @@ async function pollStatus(){
       $('stSpeed').className='acc';
       $('stEta').textContent=fmtEta(d.etaSeconds);
       $('stSummary').textContent='Sending '+d.completedFiles.toLocaleString()+' / '+d.fileCount.toLocaleString()+' files';
-      $('conn').textContent='Streaming directly — keep this tab open.';
+      $('conn').textContent='Streaming directly from disk.';
     }else if(pc>=100&&d.totalSent>0){
       $('stSpeed').textContent='Done';
       $('stSpeed').className='ok';
@@ -487,9 +273,8 @@ async function cancelCurrentTransfer(){
   if(!session)return;
   $('cancelBtn').disabled=true;
   $('cancelBtn').textContent='Cancelling…';
-  abortActiveTransfers();
   try{
-    await fetch('/api/session/'+encodeURIComponent(session.id)+'/cancel?token='+encodeURIComponent(session.senderToken),{method:'POST'});
+    await fetch('/api/session/'+encodeURIComponent(session.id)+'/cancel',{method:'POST'});
   }catch{}
   $('stSpeed').textContent='Cancelled';
   $('stSpeed').className='';
@@ -500,33 +285,20 @@ async function cancelCurrentTransfer(){
 }
 
 function resetSession(){
-  abortActiveTransfers();
-  if(sse){try{sse.close()}catch{}sse=null}
   clearInterval(pollTimer);
   if(session){
-    fetch('/api/session/'+encodeURIComponent(session.id)+'?token='+encodeURIComponent(session.senderToken),{method:'DELETE'}).catch(()=>{});
+    fetch('/api/session/'+encodeURIComponent(session.id),{method:'DELETE',headers:HDR}).catch(()=>{});
   }
   session=null;
-  selectedFiles=[];
   $('netRow').innerHTML='';
   $('err').textContent='';
   $('res').style.display='none';
   $('picker').style.display='block';
 }
 
-$('pickFiles').onclick=()=>$('fileInput').click();
-$('pickFolder').onclick=()=>$('folderInput').click();
-$('fileInput').onchange=e=>startSession(collectFromInput(e.target.files,false));
-$('folderInput').onchange=e=>startSession(collectFromInput(e.target.files,true));
+$('pickFiles').onclick=()=>pick('files');
+$('pickFolder').onclick=()=>pick('folder');
 $('cancelBtn').onclick=cancelCurrentTransfer;
 $('again').onclick=resetSession;
-
-const dz=$('dropzone');
-['dragenter','dragover'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add('drag')}));
-['dragleave','drop'].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove('drag')}));
-dz.addEventListener('drop',async e=>{
-  const bundle=await collectDroppedItems(e.dataTransfer);
-  startSession(bundle);
-});
 </script>
 </body></html>
